@@ -219,6 +219,29 @@ async function redirectToGate(details) {
   await showGate(details.tabId, details.url);
 }
 
+// The error Chrome reports for a navigation that a block rule stopped.
+const BLOCKED_NAVIGATION_ERROR = 'net::ERR_BLOCKED_BY_CLIENT';
+
+// The URL that the latest navigation of each tab started with. Kept in memory only: the start and the failure of
+// one navigation arrive back to back, so the same run of the service worker receives both.
+const navigationStartUrls = new Map();
+
+function rememberNavigationStart(details) {
+  if (details.frameId === 0) navigationStartUrls.set(details.tabId, details.url);
+}
+
+// A server redirect from a URL that is not protected to a protected one (the end of a single sign-on, for example)
+// is stopped by the block rule in the middle of the navigation. No navigation starts or commits with the protected
+// URL, so the failure is the only event that carries it.
+async function redirectBlockedNavigationToGate(details) {
+  if (details.frameId !== 0 || details.error !== BLOCKED_NAVIGATION_ERROR) return;
+  // A navigation that started with a protected URL was sent to the gate page when it started. Sending it again
+  // would load the gate page a second time and close the Touch ID dialog that the first load opened.
+  const startUrl = navigationStartUrls.get(details.tabId);
+  if (startUrl !== undefined && isGatedUrl(startUrl, await getRules())) return;
+  await redirectToGate(details);
+}
+
 async function refreshUnlockedBadge(details) {
   if (details.frameId !== 0 || !(await isTabUnlocked(details.tabId))) return;
   await showUnlockedBadge(details.tabId);
@@ -363,7 +386,9 @@ onSettingsChanged(() => {
 });
 
 // Some sites switch screens by changing only the fragment, so navigations other than page loads are watched too.
-// onCommitted is needed to catch the final URL when a redirect arrives from a URL that is not protected.
+// onCommitted catches the final URL of a server redirect that arrives from a URL that is not protected, for a
+// protected URL that has no block rule (supportedNetworkRules). With a block rule the redirect never commits;
+// onErrorOccurred below catches that.
 const NAVIGATION_EVENTS = [
   chrome.webNavigation.onBeforeNavigate,
   chrome.webNavigation.onCommitted,
@@ -375,6 +400,12 @@ for (const navigationEvent of NAVIGATION_EVENTS) {
     redirectToGate(details).catch(logError('Failed to redirect to the gate page'));
   }, WATCHED_NAVIGATIONS);
 }
+
+// The start is stored without waiting for anything, so it is there by the time the failure of the same navigation arrives.
+chrome.webNavigation.onBeforeNavigate.addListener(rememberNavigationStart, WATCHED_NAVIGATIONS);
+chrome.webNavigation.onErrorOccurred.addListener((details) => {
+  redirectBlockedNavigationToGate(details).catch(logError('Failed to redirect a blocked navigation to the gate page'));
+}, WATCHED_NAVIGATIONS);
 
 // Chrome drops a tab's badge when the tab loads another page, so it is shown again while the tab is still unlocked.
 chrome.webNavigation.onCommitted.addListener((details) => {
@@ -411,4 +442,5 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 chrome.tabs.onRemoved.addListener((tabId) => {
   relockTab(tabId).catch(logError('Failed to relock on tab close'));
   chrome.storage.session.remove(unlockRequestKey(tabId)).catch(logError('Failed to forget the unlock request'));
+  navigationStartUrls.delete(tabId);
 });
